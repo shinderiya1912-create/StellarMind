@@ -1,0 +1,5 @@
+cenv/
+__pycache__/
+*.pyc
+.streamlit/secrets.toml
+astro_dataset_maxia/

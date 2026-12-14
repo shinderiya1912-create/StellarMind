@@ -67,7 +67,10 @@ except ImportError:
 warnings.filterwarnings("ignore")
 
 # ── Config ────────────────────────────────────────────────────────────────────
-NASA_API_KEY = "lHWLUl1whQWCcQ8tvpJ5zN31IygbW5p2EEWij66q"   # ← Replace with your free key from api.nasa.gov
+try:
+    NASA_API_KEY = st.secrets["NASA_API_KEY"]
+except Exception:
+    NASA_API_KEY = "DEMO_KEY"  # ← Replace with your free key from api.nasa.gov
 
 FEATURES      = ["alpha", "delta", "u", "g", "r", "i", "z", "redshift"]
 TARGET        = "class"
@@ -237,7 +240,7 @@ def get_class_info(pred_class):
 
 # ── Streamlit Page Setup ───────────────────────────────────────────────────────
 st.set_page_config(
-    page_title="AI Stellar Object Classification",
+    page_title="StellarMind-AI Stellar Object Classification",
     page_icon="🔭",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -755,7 +758,7 @@ with st.sidebar:
     st.markdown("""
     <div style='text-align:center; padding:1rem 0'>
         <div style='font-size:3rem'>🔭</div>
-        <div style='font-size:1.1rem; font-weight:700; color:#4FC3F7'>AI Stellar Classifier</div>
+        <div style='font-size:1.1rem; font-weight:700; color:#4FC3F7'>StellarMind-AI Stellar Classifier</div>
     </div>
     """, unsafe_allow_html=True)
     st.markdown("---")
@@ -774,8 +777,7 @@ with st.sidebar:
         Random Forest · XGBoost<br>
         Decision Tree · Logistic Regression<br>CNN (Image)<br><br>
         <b>Best Accuracy</b><br>
-        <span style='color:#4FC3F7; font-size:1.1rem'>97.89%</span><br>(Random Forest)<br><br>
-        Riya Shinde | Kunal Maid<br>M.Sc. Data Science, 2026 <br>Savitribai Phule Pune University
+        
     </div>
     """, unsafe_allow_html=True)
 

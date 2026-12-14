@@ -92,3 +92,4 @@ The app opens automatically at **http://localhost:8501**
 - Without `shap` library, a fallback SHAP-style chart is shown using model internals
 - DEMO_KEY for NASA API is limited to 30 requests/hour; get your own free key for unlimited use
 "# StellarMind" 
+"# StellarMind" 

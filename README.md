@@ -1,6 +1,5 @@
-# 🔭 AI-Based Stellar Object Classification
-**Savitribai Phule Pune University | M.Sc. Data Science 2026**
-*Riya Shinde (DS25MS48) | Kunal Maid (DS25MS29) | Guide: Dr. Manisha Bharati*
+# 🔭 StellarMind-AI-Based Stellar Object Classification
+
 
 ---
 

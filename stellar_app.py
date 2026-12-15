@@ -28,6 +28,9 @@ NASA API KEY:
 # ── Imports ────────────────────────────────────────────────────────────────────
 import os, io, warnings, requests, json
 from datetime import datetime
+from html import escape
+from html.parser import HTMLParser
+from urllib.parse import urlparse
 
 import streamlit as st
 import numpy as np
@@ -70,7 +73,7 @@ warnings.filterwarnings("ignore")
 try:
     NASA_API_KEY = st.secrets["NASA_API_KEY"]
 except Exception:
-    NASA_API_KEY = "DEMO_KEY"  # ← Replace with your free key from api.nasa.gov
+    NASA_API_KEY = "DEMO_KEY"  # Set your own key in .streamlit/secrets.toml if needed.
 
 FEATURES      = ["alpha", "delta", "u", "g", "r", "i", "z", "redshift"]
 TARGET        = "class"
@@ -401,85 +404,189 @@ def train_models(df):
 
 @st.cache_resource(show_spinner=False)
 def load_cnn_model(dataset_dir="astro_dataset_maxia/training"):
-    """
-    Loads a CNN model.
-    Priority: (1) saved .h5 file, (2) train from dataset/ folder, (3) return None.
-    Returns (model, class_names) or (None, IMAGE_CLASSES).
-    """
-    saved_path = "stellar_cnn_model.h5"
+    """Load the compatible MobileNetV2 model or train it from the existing folders.
 
-    # ── Detect class names from folder structure ──────────────────────────
-    if os.path.isdir(dataset_dir):
-        class_names = sorted([
-            d for d in os.listdir(dataset_dir)
-            if os.path.isdir(os.path.join(dataset_dir, d))
-            and not d.startswith(".")
-        ])
-    else:
-        class_names = IMAGE_CLASSES
+    The existing dataset is used as-is. Class names and output indices are saved
+    together so a model can never silently be paired with a different label order.
+    The old stellar_cnn_model.h5 is deliberately not reused because it was trained
+    with a different CNN/preprocessing pipeline.
+    """
+    saved_path = "stellar_cnn_mobilenetv2.keras"
+    labels_path = "stellar_cnn_mobilenetv2_classes.json"
 
-    # ── Try importing TensorFlow ──────────────────────────────────────────
+    if not os.path.isdir(dataset_dir):
+        return None, IMAGE_CLASSES
+
+    class_names = sorted([
+        name for name in os.listdir(dataset_dir)
+        if os.path.isdir(os.path.join(dataset_dir, name)) and not name.startswith(".")
+    ])
+    if not class_names:
+        return None, class_names
+
     try:
         import tensorflow as tf
-        from tensorflow.keras import layers, models as km
+        from tensorflow.keras import layers, models
+        from sklearn.utils.class_weight import compute_class_weight
         tf.get_logger().setLevel("ERROR")
+        tf.keras.utils.set_random_seed(42)
     except ImportError:
-        return None, class_names   # TF not installed
+        return None, class_names
 
-    # ── Load pre-trained model if it exists ───────────────────────────────
-    if os.path.exists(saved_path):
+    # Load only a model whose saved class order exactly matches the current folders.
+    if os.path.isfile(saved_path) and os.path.isfile(labels_path):
         try:
-            model = tf.keras.models.load_model(saved_path)
-            return model, class_names
+            with open(labels_path, "r", encoding="utf-8") as file:
+                saved_classes = json.load(file)["class_names"]
+            if saved_classes == class_names:
+                loaded_model = tf.keras.models.load_model(saved_path)
+                if int(loaded_model.output_shape[-1]) == len(class_names):
+                    return loaded_model, class_names
         except Exception:
-            pass   # corrupt save — fall through to re-train
+            # Incomplete, incompatible, or damaged model: train a fresh CNN below.
+            pass
 
-    # ── Dataset folder must exist to train ───────────────────────────────
-    if not os.path.isdir(dataset_dir) or len(class_names) == 0:
+    # Collect image paths and integer labels from the existing folder structure.
+    valid_extensions = (".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp")
+    image_paths, image_labels = [], []
+    for class_index, class_name in enumerate(class_names):
+        class_dir = os.path.join(dataset_dir, class_name)
+        class_files = [
+            os.path.join(root, filename)
+            for root, _, filenames in os.walk(class_dir)
+            for filename in filenames
+            if filename.lower().endswith(valid_extensions)
+        ]
+        image_paths.extend(sorted(class_files))
+        image_labels.extend([class_index] * len(class_files))
+
+    if not image_paths or any(image_labels.count(i) < 2 for i in range(len(class_names))):
         return None, class_names
 
-    # ── Train CNN from dataset ────────────────────────────────────────────
     try:
-        datagen = tf.keras.preprocessing.image.ImageDataGenerator(
-            rescale=1./255,
-            rotation_range=20,
-            horizontal_flip=True,
-            zoom_range=0.2,
-            validation_split=0.2,
+        from sklearn.model_selection import train_test_split
+        train_paths, val_paths, train_labels, val_labels = train_test_split(
+            image_paths,
+            image_labels,
+            test_size=0.20,
+            random_state=42,
+            stratify=image_labels,
         )
-        train_gen = datagen.flow_from_directory(
-            dataset_dir, target_size=IMG_SIZE, batch_size=32,
-            class_mode="categorical", subset="training",
-        )
-        val_gen = datagen.flow_from_directory(
-            dataset_dir, target_size=IMG_SIZE, batch_size=32,
-            class_mode="categorical", subset="validation",
-        )
-        class_names = list(train_gen.class_indices.keys())
-        n_classes   = len(class_names)
 
-        model = km.Sequential([
-            layers.Input(shape=(*IMG_SIZE, 3)),
-            layers.Conv2D(32,  3, activation="relu", padding="same"), layers.MaxPooling2D(),
-            layers.Conv2D(64,  3, activation="relu", padding="same"), layers.MaxPooling2D(),
-            layers.Conv2D(128, 3, activation="relu", padding="same"), layers.MaxPooling2D(),
-            layers.Conv2D(256, 3, activation="relu", padding="same"), layers.MaxPooling2D(),
-            layers.GlobalAveragePooling2D(),
-            layers.Dense(256, activation="relu"),
-            layers.Dropout(0.4),
-            layers.Dense(128, activation="relu"),
-            layers.Dropout(0.3),
-            layers.Dense(n_classes, activation="softmax"),
-        ])
-        model.compile(optimizer="adam",
-                      loss="categorical_crossentropy",
-                      metrics=["accuracy"])
-        model.fit(train_gen, validation_data=val_gen, epochs=20, verbose=0)
+        image_height, image_width = IMG_SIZE
+        batch_size = 32
+        autotune = tf.data.AUTOTUNE
+
+        def load_and_preprocess(path, label):
+            image_bytes = tf.io.read_file(path)
+            image = tf.io.decode_image(image_bytes, channels=3, expand_animations=False)
+            image.set_shape([None, None, 3])
+            # Pad instead of stretching: preserve the original image aspect ratio.
+            image = tf.image.resize_with_pad(image, image_height, image_width)
+            image = tf.cast(image, tf.float32)
+            image = tf.keras.applications.mobilenet_v2.preprocess_input(image)
+            return image, tf.cast(label, tf.int32)
+
+        def make_dataset(paths, labels, training=False):
+            dataset = tf.data.Dataset.from_tensor_slices((paths, labels))
+            if training:
+                dataset = dataset.shuffle(
+                    buffer_size=len(paths), seed=42, reshuffle_each_iteration=True
+                )
+            dataset = dataset.map(load_and_preprocess, num_parallel_calls=autotune)
+            dataset = dataset.batch(batch_size).prefetch(autotune)
+            return dataset
+
+        train_ds = make_dataset(train_paths, train_labels, training=True)
+        val_ds = make_dataset(val_paths, val_labels, training=False)
+
+        # Compensate for unequal folder sizes without modifying any dataset files.
+        class_weights_array = compute_class_weight(
+            class_weight="balanced",
+            classes=np.arange(len(class_names)),
+            y=np.asarray(train_labels),
+        )
+        class_weights = {i: float(weight) for i, weight in enumerate(class_weights_array)}
+
+        # Transfer learning: use ImageNet visual features, then fine-tune the top layers.
+        augmentation = tf.keras.Sequential([
+            layers.RandomFlip("horizontal_and_vertical"),
+            layers.RandomRotation(0.08),
+            layers.RandomZoom(0.10),
+        ], name="image_augmentation")
+
+        backbone = tf.keras.applications.MobileNetV2(
+            include_top=False,
+            weights="imagenet",
+            input_shape=(image_height, image_width, 3),
+        )
+        backbone.trainable = False
+
+        inputs = layers.Input(shape=(image_height, image_width, 3))
+        x = augmentation(inputs)
+        x = backbone(x, training=False)
+        x = layers.GlobalAveragePooling2D()(x)
+        x = layers.Dropout(0.35)(x)
+        x = layers.Dense(256, activation="relu")(x)
+        x = layers.Dropout(0.25)(x)
+        outputs = layers.Dense(len(class_names), activation="softmax")(x)
+        model = models.Model(inputs, outputs, name="StellarMind_MobileNetV2")
+
+        callbacks = [
+            tf.keras.callbacks.EarlyStopping(
+                monitor="val_loss", patience=4, restore_best_weights=True
+            ),
+            tf.keras.callbacks.ReduceLROnPlateau(
+                monitor="val_loss", factor=0.2, patience=2, min_lr=1e-7
+            ),
+        ]
+
+        model.compile(
+            optimizer=tf.keras.optimizers.Adam(learning_rate=1e-3),
+            loss="sparse_categorical_crossentropy",
+            metrics=["accuracy"],
+        )
+        model.fit(
+            train_ds,
+            validation_data=val_ds,
+            epochs=15,
+            class_weight=class_weights,
+            callbacks=callbacks,
+            verbose=1,
+        )
+
+        # Fine-tune the final backbone layers with a very small learning rate.
+        backbone.trainable = True
+        for layer in backbone.layers[:-30]:
+            layer.trainable = False
+        for layer in backbone.layers:
+            if isinstance(layer, layers.BatchNormalization):
+                layer.trainable = False
+
+        model.compile(
+            optimizer=tf.keras.optimizers.Adam(learning_rate=1e-5),
+            loss="sparse_categorical_crossentropy",
+            metrics=["accuracy"],
+        )
+        model.fit(
+            train_ds,
+            validation_data=val_ds,
+            epochs=10,
+            class_weight=class_weights,
+            callbacks=callbacks,
+            verbose=1,
+        )
+
+        # Save model and its exact output-index mapping as a matched pair.
         model.save(saved_path)
-        return model, class_names
-    except Exception:
-        return None, class_names
+        with open(labels_path, "w", encoding="utf-8") as file:
+            json.dump({"class_names": class_names}, file, indent=2)
 
+        return model, class_names
+    except Exception as exc:
+        # Keep the app alive; the image page will report that CNN is unavailable.
+        print(f"CNN training/loading error: {exc}")
+        return None, class_names
 # ══════════════════════════════════════════════════════════════════════════════
 # HELPER FUNCTIONS
 # ══════════════════════════════════════════════════════════════════════════════
@@ -589,44 +696,164 @@ def plot_model_comparison():
     plt.tight_layout()
     return fig
 
-def get_nasa_apod():
+class _APODHTMLSanitizer(HTMLParser):
+    """Keep safe formatting and hyperlinks from NASA's HTML explanation."""
+    ALLOWED_TAGS = {"a", "strong", "b", "em", "i", "br", "p", "ul", "ol", "li", "blockquote", "code"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag not in self.ALLOWED_TAGS:
+            return
+        if tag == "a":
+            href = dict(attrs).get("href", "")
+            parsed = urlparse(href)
+            if parsed.scheme in ("http", "https") and parsed.netloc:
+                self.parts.append(f'<a href="{escape(href, quote=True)}" target="_blank" rel="noopener noreferrer">')
+            else:
+                self.parts.append("<a>")
+        elif tag == "br":
+            self.parts.append("<br>")
+        else:
+            self.parts.append(f"<{tag}>")
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag in self.ALLOWED_TAGS and tag != "br":
+            self.parts.append(f"</{tag}>")
+
+    def handle_data(self, data):
+        self.parts.append(escape(data))
+
+    def get_html(self):
+        return "".join(self.parts)
+
+
+def sanitize_apod_explanation(explanation):
+    """Render NASA's explanation markup safely while retaining links and emphasis."""
+    parser = _APODHTMLSanitizer()
+    parser.feed(str(explanation or ""))
+    parser.close()
+    return parser.get_html()
+
+
+def get_nasa_apod(apod_date=None):
+    """Fetch one exact APOD date from NASA's current WordPress endpoint.
+
+    The single-date route uses the legacy YYMMDD date code. Using the date in
+    the URL avoids silently receiving the latest APOD when a date query is ignored.
+    Returns (data, error).
+    """
+    if not apod_date:
+        apod_date = datetime.now().date().isoformat()
     try:
-        url = f"https://api.nasa.gov/planetary/apod?api_key={NASA_API_KEY}"
-        r = requests.get(url, timeout=8)
-        return r.json()
-    except Exception:
-        return None
+        requested_date = datetime.strptime(str(apod_date), "%Y-%m-%d").date()
+    except ValueError:
+        return None, "Invalid APOD date. Please choose a valid date."
+
+    date_code = requested_date.strftime("%y%m%d")
+    url = f"https://science.nasa.gov/wp-json/wp/v2/apod-basic/{date_code}"
+    params = {"api_key": NASA_API_KEY}
+
+    try:
+        response = requests.get(url, params=params, timeout=25)
+        if response.status_code == 404:
+            return None, f"NASA has no Astronomy Picture of the Day available for {requested_date.isoformat()}."
+        response.raise_for_status()
+        payload = response.json()
+        if isinstance(payload, list):
+            payload = next((item for item in payload if isinstance(item, dict) and item.get("date") == requested_date.isoformat()), None)
+        if not isinstance(payload, dict) or not payload:
+            return None, f"NASA did not return an APOD for {requested_date.isoformat()}."
+
+        returned_date = payload.get("date")
+        if returned_date and returned_date != requested_date.isoformat():
+            return None, (f"NASA returned {returned_date} instead of the selected date "
+                          f"{requested_date.isoformat()}. Please try again.")
+        return payload, None
+    except requests.exceptions.Timeout:
+        return None, "NASA APOD took too long to respond. Please try again."
+    except requests.exceptions.ConnectionError:
+        return None, "Could not connect to NASA. Check your internet connection or firewall."
+    except requests.exceptions.HTTPError as exc:
+        status = exc.response.status_code if exc.response is not None else "unknown"
+        return None, f"NASA APOD returned HTTP {status} for {requested_date.isoformat()}."
+    except (ValueError, requests.exceptions.RequestException) as exc:
+        return None, f"Could not read the NASA APOD response: {exc}"
+    except Exception as exc:
+        return None, f"Unexpected NASA APOD error: {exc}"
 
 def get_nasa_news():
+    """Fetch recent NASA news from its official RSS feed, then use Spaceflight News as fallback."""
+    import xml.etree.ElementTree as ET
+    import re
+    from html import unescape
+
+    def clean_html(value):
+        value = re.sub(r"<[^>]+>", " ", value or "")
+        return re.sub(r"\s+", " ", unescape(value)).strip()
+
+    # NASA's official news-release RSS feed is more stable than the old timeline API.
     try:
-        url = "https://www.nasa.gov/api/2/timeline/?page=1&page_size=8&_format=json"
-        r = requests.get(url, timeout=8)
-        if r.status_code == 200:
-            return r.json().get("results", [])
+        feed_url = "https://www.nasa.gov/news-release/feed/"
+        response = requests.get(feed_url, timeout=15,
+                                headers={"User-Agent": "StellarMind-AI/1.0"})
+        response.raise_for_status()
+        root = ET.fromstring(response.content)
+        articles = []
+        for item in root.findall(".//item")[:8]:
+            title = clean_html(item.findtext("title", default=""))
+            summary = clean_html(item.findtext("description", default=""))
+            link = (item.findtext("link", default="") or "").strip()
+            pub_date = (item.findtext("pubDate", default="") or "").strip()
+            if title and link:
+                articles.append({
+                    "title": title,
+                    "summary": summary or "Open the NASA article to read more.",
+                    "url": link,
+                    "date": pub_date,
+                    "source": "NASA"
+                })
+        if articles:
+            return articles
     except Exception:
         pass
-    # fallback to SpaceFlightNews API
+
+    # Fallback to Spaceflight News API if NASA's feed is temporarily unavailable.
     try:
-        url = "https://api.spaceflightnewsapi.net/v4/articles/?limit=6"
-        r = requests.get(url, timeout=8)
-        if r.status_code == 200:
-            items = r.json().get("results", [])
-            return [{"title": i["title"], "summary": i["summary"],
-                     "url": i["url"], "date": i["published_at"][:10]}
-                    for i in items]
+        url = "https://api.spaceflightnewsapi.net/v4/articles/?limit=8"
+        response = requests.get(url, timeout=15)
+        response.raise_for_status()
+        items = response.json().get("results", [])
+        return [{
+            "title": item.get("title", "Untitled article"),
+            "summary": item.get("summary", ""),
+            "url": item.get("url", ""),
+            "date": (item.get("published_at", "") or "")[:10],
+            "source": "Spaceflight News"
+        } for item in items if item.get("url")]
     except Exception:
-        pass
-    return []
+        return []
 
 def predict_image_with_info(img_pil, model, class_names):
-    """Predict class of astrophysical image using loaded CNN model."""
-    import numpy as np
-    img_resized = img_pil.resize(IMG_SIZE)
-    arr = np.array(img_resized.convert("RGB")) / 255.0
-    arr = np.expand_dims(arr, 0)
-    preds = model.predict(arr, verbose=0)[0]
-    idx = np.argmax(preds)
-    return class_names[idx], preds
+    """Predict using the same aspect-ratio-preserving preprocessing as CNN training."""
+    import tensorflow as tf
+    image = tf.convert_to_tensor(np.asarray(img_pil.convert("RGB")))
+    image = tf.image.resize_with_pad(image, IMG_SIZE[0], IMG_SIZE[1])
+    image = tf.cast(image, tf.float32)
+    image = tf.keras.applications.mobilenet_v2.preprocess_input(image)
+    image = tf.expand_dims(image, axis=0)
+    predictions = model.predict(image, verbose=0)[0]
+
+    if len(predictions) != len(class_names):
+        raise ValueError(
+            f"CNN returned {len(predictions)} scores for {len(class_names)} class labels."
+        )
+    top_index = int(np.argmax(predictions))
+    return class_names[top_index], predictions
 
 def predict_image_heuristic(img_pil):
     """
@@ -1016,10 +1243,11 @@ elif st.session_state["active_page"] == "🖼️  Image Prediction":
         cnn_model, cnn_classes = load_cnn_model()
 
     if cnn_model is None:
-        dataset_exists = os.path.isdir("dataset") and len([
-            d for d in os.listdir("dataset")
-            if os.path.isdir(os.path.join("dataset", d)) and not d.startswith(".")
-        ]) > 0 if os.path.isdir("dataset") else False
+        cnn_dataset_dir = "astro_dataset_maxia/training"
+        dataset_exists = os.path.isdir(cnn_dataset_dir) and len([
+            d for d in os.listdir(cnn_dataset_dir)
+            if os.path.isdir(os.path.join(cnn_dataset_dir, d)) and not d.startswith(".")
+        ]) > 0 if os.path.isdir(cnn_dataset_dir) else False
 
         try:
             import tensorflow as tf
@@ -1049,7 +1277,7 @@ elif st.session_state["active_page"] == "🖼️  Image Prediction":
     uploaded = st.file_uploader(
         "Upload an astrophysical image (JPG, PNG, WEBP)",
         type=["jpg", "jpeg", "png", "webp"],
-        help="Best results with clear images of galaxies, stars, quasars, black holes, or nebulae"
+        help="Upload a clear image belonging to one of the 12 classes in astro_dataset_maxia/training."
     )
 
     if uploaded:
@@ -1063,13 +1291,15 @@ elif st.session_state["active_page"] == "🖼️  Image Prediction":
 
         with col_result:
             with st.spinner("🧠 Classifying image..."):
-                if cnn_model is not None:
-                    pred_class, probs = predict_image_with_info(img_pil, cnn_model, cnn_classes)
-                    mode_note = "CNN Model"
-                else:
-                    pred_class, probs = predict_image_heuristic(img_pil)
-                    cnn_classes = IMAGE_CLASSES
-                    mode_note = "Demo/Heuristic Mode"
+                if cnn_model is None:
+                    st.error(
+                        "The CNN model could not be loaded or trained. "
+                        "No heuristic prediction was substituted because it supports a "
+                        "different set of classes. Check the terminal for the CNN error."
+                    )
+                    st.stop()
+                pred_class, probs = predict_image_with_info(img_pil, cnn_model, cnn_classes)
+                mode_note = "MobileNetV2 CNN"
 
             conf = float(probs.max()) * 100
             # Use smart lookup — handles any case variation from CNN class names
@@ -1154,82 +1384,94 @@ elif st.session_state["active_page"] == "🖼️  Image Prediction":
         for fact in matched_facts:
             st.markdown(f"• {fact}")
 
-
-
 # ══════════════════════════════════════════════════════════════════════════════
-# PAGE 3: EXPLORE MORE
+# PAGE 3: NASA ASTRONOMY PICTURE OF THE DAY
 # ══════════════════════════════════════════════════════════════════════════════
 
 elif st.session_state["active_page"] == "🌍  NASA APOD":
     st.markdown('<div class="main-title">🌍 NASA Astronomy Picture of the Day</div>', unsafe_allow_html=True)
-    st.markdown('<div class="sub-title">Daily astronomy image with scientific description from NASA</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sub-title">Discover a new image or video of the universe, with an explanation from NASA</div>', unsafe_allow_html=True)
 
-    with st.spinner("Fetching from NASA..."):
-        apod = get_nasa_apod()
+    selected_apod_date = st.date_input(
+        "Choose an APOD date",
+        value=datetime.now().date(),
+        min_value=datetime(1995, 6, 16).date(),
+        max_value=datetime.now().date(),
+        key="apod_date"
+    )
 
-    if apod and "url" in apod:
-        media = apod.get("media_type", "image")
-        col1, col2 = st.columns([1.2, 1])
-        with col1:
-            if media == "image":
-                st.image(apod["url"], use_container_width=True)
-            elif media == "video":
-                st.video(apod["url"])
-        with col2:
-            st.markdown(f"""
-            <div class="prediction-box">
-                <div style="font-size:1.5rem; font-weight:700; color:#4FC3F7">{apod.get('title','')}</div>
-                <div style="color:#9E9E9E; font-size:0.85rem; margin:0.5rem 0">{apod.get('date','')}</div>
-            </div>
-            """, unsafe_allow_html=True)
-            st.markdown(f"""
-            <div class="info-box">
-                {apod.get('explanation','')}
-            </div>
-            """, unsafe_allow_html=True)
-            if "copyright" in apod:
-                st.caption(f"© {apod['copyright']}")
+    with st.spinner("🚀 Fetching Astronomy Picture of the Day from NASA..."):
+        apod_data, apod_error = get_nasa_apod(selected_apod_date.strftime("%Y-%m-%d"))
+
+    if apod_error:
+        st.error(apod_error)
+        st.caption("If this continues, check your internet connection and try again later.")
     else:
-        st.error("Could not fetch NASA APOD. Check your internet connection or get a free key at api.nasa.gov and replace NASA_API_KEY at the top of this script.")
-        st.markdown("""
-        <div class="info-box">
-        NASA's Astronomy Picture of the Day (APOD) features a different image of our universe each day,
-        with a brief explanation written by a professional astronomer.<br><br>
-        Visit: <a href="https://apod.nasa.gov" target="_blank" style="color:#4FC3F7">apod.nasa.gov</a>
-        </div>
-        """, unsafe_allow_html=True)
+        st.markdown(f'<div class="section-header">{apod_data.get("title", "NASA APOD")}</div>', unsafe_allow_html=True)
+        st.caption(f"Date: {apod_data.get('date', selected_apod_date.strftime('%Y-%m-%d'))}")
+
+        media_type = (apod_data.get("media_type") or "image").lower()
+        image_url = apod_data.get("hdurl") or apod_data.get("image_url")
+        article_url = apod_data.get("permalink") or apod_data.get("url")
+
+        if media_type == "image" and image_url:
+            st.image(image_url, width=250)
+        elif media_type == "video":
+            st.info("Today's APOD is a video or video-based feature. Open the NASA page to view it.")
+            if article_url:
+                st.link_button("Watch on NASA", article_url)
+        elif image_url:
+            st.image(image_url, width=250)
+        elif article_url:
+            st.info("NASA has provided an article page for today's feature.")
+            st.link_button("Open NASA APOD", article_url)
+        else:
+            st.warning("NASA returned the APOD details, but no displayable media URL was provided.")
+
+        explanation = apod_data.get("explanation", "")
+        if explanation:
+            st.markdown('<div class="section-header">About this image</div>', unsafe_allow_html=True)
+            # NASA explanations may contain HTML links, bold text and line breaks.
+            # Sanitize supported markup, then render it as formatted HTML instead of
+            # showing literal tags such as <strong> and <a href=...>.
+            st.markdown(sanitize_apod_explanation(explanation), unsafe_allow_html=True)
+
+        credit = apod_data.get("credit") or apod_data.get("copyright")
+        if credit:
+            st.caption(f"Image credit / copyright: {credit}")
+        if article_url:
+            st.markdown(f"[View the original NASA APOD page]({article_url})")
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PAGE 4: NASA LIVE NEWS
+# ══════════════════════════════════════════════════════════════════════════════
 
 elif st.session_state["active_page"] == "📰  NASA Live News":
     st.markdown('<div class="main-title">📰 NASA Live Space News</div>', unsafe_allow_html=True)
-    st.markdown('<div class="sub-title">Latest space news and updates from NASA</div>', unsafe_allow_html=True)
+    st.markdown('<div class="sub-title">Latest news releases and updates from NASA</div>', unsafe_allow_html=True)
 
-    with st.spinner("Fetching latest space news..."):
-        articles = get_nasa_news()
+    # Clicking this button reruns the page and requests a fresh news feed.
+    st.button("🔄 Refresh News", key="refresh_nasa_news")
 
-    if articles:
-        for art in articles:
-            title_n   = art.get("title", "No title")
-            summary_n = art.get("summary", art.get("body", "")[:300] + "...")
-            url_n     = art.get("url", "#")
-            date_n    = art.get("date", art.get("published_at", "")[:10] if "published_at" in art else "")
-            st.markdown(f"""
-            <div class="info-box" style="margin-bottom:1rem">
-                <div style="font-weight:700; color:#4FC3F7; font-size:1.05rem">{title_n}</div>
-                <div style="color:#9E9E9E; font-size:0.78rem; margin:0.2rem 0">{date_n}</div>
-                <div style="color:#ccc; margin-top:0.5rem">{summary_n[:280]}...</div>
-                <a href="{url_n}" target="_blank" style="color:#CE93D8; font-size:0.85rem">Read more →</a>
-            </div>
-            """, unsafe_allow_html=True)
+    with st.spinner("🌐 Fetching the latest space news..."):
+        news_items = get_nasa_news()
+
+    if news_items:
+        st.caption(f"Showing {len(news_items)} recent articles. Sources: NASA RSS, with Spaceflight News as fallback.")
+        for index, article in enumerate(news_items, start=1):
+            with st.container(border=True):
+                st.markdown(f"### {index}. {article.get('title', 'Untitled article')}")
+                meta = " • ".join(part for part in [article.get("source", "Space News"), article.get("date", "")] if part)
+                if meta:
+                    st.caption(meta)
+                if article.get("summary"):
+                    st.write(article["summary"])
+                if article.get("url"):
+                    st.markdown(f"[Read full article]({article['url']})")
     else:
-        st.warning("Could not fetch live news. Check your internet connection.")
-        st.markdown("""
-        <div class="info-box">
-        📡 For live NASA news, visit:<br>
-        • <a href="https://www.nasa.gov/news" target="_blank" style="color:#4FC3F7">nasa.gov/news</a><br>
-        • <a href="https://www.spaceflightnewsapi.net" target="_blank" style="color:#4FC3F7">spaceflightnewsapi.net</a>
-        </div>
-        """, unsafe_allow_html=True)
-
+        st.error("Unable to load news from NASA or the Spaceflight News fallback right now.")
+        st.write("Please check your internet connection and use **Refresh News** to try again.")
 elif st.session_state["active_page"] == "🔍  Explore More":
     st.markdown('<div class="main-title">🔍 Explore More</div>', unsafe_allow_html=True)
     st.markdown('<div class="sub-title">Deep dive into data, models, and live space content</div>', unsafe_allow_html=True)
